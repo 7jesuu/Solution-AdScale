@@ -1,0 +1,142 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_LEFT_RIGHT()
+
+title C4 Container Diagram — AdScale Target Architecture (1 Year)
+
+' ====================== Акторы ======================
+Person(advertiser, "Рекламодатель", "Управляет кампаниями, бюджетами и ставками")
+Person_Ext(endUser, "Пользователь сайта/приложения", "Просматривает рекламу, кликает")
+
+System_Ext(dspPartner, "DSP-партнёры", "Отправляют bid requests, получают bid responses (OpenRTB)")
+System_Ext(paymentGateway, "Платёжный шлюз", "Пополнение бюджетов")
+
+' ====================== Внешний периметр ======================
+System_Boundary(edge, "Edge & Ingress") {
+    Container(apiGateway, "API Gateway", "Kong / Envoy / AWS ALB", "Маршрутизация, rate limiting, TLS termination, аутентификация")
+    Container(cdn, "CDN", "CloudFront / Fastly", "Кэширование статики и баннеров")
+}
+
+' ====================== Critical Path (Latency-critical) ======================
+System_Boundary(rtb, "RTB Critical Path") {
+    Container(bidService, "Bid Request Service", "Go / C++", "Приём OpenRTB-запросов, валидация, обогащение, маршрутизация")
+    Container(auctionService, "Auction Service", "C++ / Go", "Взвешивание ставок, бизнес-правила, определение победителя. Горизонтально масштабируемый")
+    Container(deliveryService, "Delivery Service", "Go / Node.js", "Формирование HTML/JS-разметки баннера и ответ")
+}
+
+' ====================== Асинхронный слой ======================
+System_Boundary(async, "Event-Driven Layer") {
+    ContainerQueue(eventBus, "Event Bus", "Apache Kafka", "Центральная шина событий: impressions, clicks, wins, budget updates")
+    Container(statsIngester, "Stats Ingester", "Go", "Приём событий показов/кликов, батчинг, запись в хранилище")
+    Container(budgetService, "Budget & Pacing Service", "Go", "Управление бюджетами, pacing, real-time списание")
+}
+
+' ====================== Бизнес-сервисы ======================
+System_Boundary(business, "Business Services") {
+    Container(campaignService, "Campaign Service", "Go", "CRUD кампаний, таргетинг, ставки, расписания")
+    Container(financialService, "Financial Service", "Go", "Счета, балансы, биллинг, интеграция с платёжным шлюзом")
+    Container(analyticsService, "Analytics Service", "Python / Go", "Агрегации, отчёты, OLAP-запросы")
+    Container(userService, "User & Identity Service", "Go", "Рекламодатели, права доступа, аутентификация")
+}
+
+' ====================== UI ======================
+Container(adCabinet, "Advertiser Dashboard", "React + BFF (Node/Go)", "Web UI для рекламодателей")
+
+' ====================== Данные ======================
+System_Boundary(data, "Data Layer") {
+    ContainerDb(auctionCache, "Auction Cache", "Redis Cluster", "Горячие данные: кампании, ставки, правила, pacing. TTL + pub/sub invalidation")
+    ContainerDb(campaignDb, "Campaign DB", "PostgreSQL (primary + replicas)", "Кампании, таргетинг, ставки")
+    ContainerDb(statsDb, "Stats Store", "ClickHouse / TimescaleDB", "События показов и кликов (append-only, высокоскоростная запись)")
+    ContainerDb(financeDb, "Finance DB", "PostgreSQL", "Балансы, транзакции, счета")
+    ContainerDb(analyticsDb, "Analytics Store", "ClickHouse", "Агрегированные данные для отчётов")
+    ContainerDb(userDb, "User DB", "PostgreSQL", "Пользователи и права")
+}
+
+' ====================== Связи: внешние ======================
+Rel(dspPartner, apiGateway, "Bid requests / responses", "HTTPS / OpenRTB")
+Rel(endUser, cdn, "Загрузка баннеров", "HTTPS")
+Rel(endUser, deliveryService, "Показы и клики (tracking)", "HTTPS")
+Rel(advertiser, adCabinet, "Управление кампаниями", "HTTPS")
+Rel(adCabinet, apiGateway, "API-вызовы", "HTTPS / REST / gRPC")
+Rel(financialService, paymentGateway, "Пополнение и списания", "HTTPS")
+
+' ====================== Critical Path ======================
+Rel(apiGateway, bidService, "Маршрутизация RTB", "gRPC / HTTP")
+Rel(bidService, auctionService, "Кандидаты + контекст", "gRPC (in-process или local)")
+Rel(auctionService, auctionCache, "Чтение кампаний, ставок, pacing", "Redis Protocol")
+Rel(auctionService, deliveryService, "Победитель аукциона", "gRPC")
+Rel(deliveryService, eventBus, "Impression / Click events", "Kafka produce")
+
+' ====================== Асинхронные потоки ======================
+Rel(eventBus, statsIngester, "События показов/кликов", "Kafka consume")
+Rel(statsIngester, statsDb, "Батч-запись событий", "Native protocol")
+Rel(eventBus, budgetService, "Win / Spend events", "Kafka consume")
+Rel(budgetService, auctionCache, "Обновление pacing", "Redis")
+Rel(budgetService, financeDb, "Списание бюджета", "SQL")
+
+' ====================== Бизнес-сервисы ======================
+Rel(apiGateway, campaignService, "Управление кампаниями", "gRPC / REST")
+Rel(apiGateway, financialService, "Финансовые операции", "gRPC / REST")
+Rel(apiGateway, analyticsService, "Отчёты и аналитика", "gRPC / REST")
+Rel(apiGateway, userService, "Аутентификация и права", "gRPC / REST")
+
+Rel(campaignService, campaignDb, "CRUD", "SQL")
+Rel(campaignService, auctionCache, "Инвалидация / прогрев кэша", "Redis + pub/sub")
+Rel(financialService, financeDb, "Транзакции", "SQL")
+Rel(analyticsService, analyticsDb, "OLAP-запросы", "SQL")
+Rel(analyticsService, statsDb, "Чтение сырых событий (если нужно)", "SQL")
+Rel(userService, userDb, "CRUD пользователей", "SQL")
+
+' ====================== Фоновые процессы ======================
+Rel(statsDb, analyticsService, "ETL / агрегации", "Batch / CDC")
+Rel(campaignService, eventBus, "Изменения кампаний", "Kafka produce")
+
+' ====================== Обоснование границ (заметки) ======================
+note right of auctionService
+  • Самый latency-critical компонент
+  • Требует независимого
+    горизонтального масштабирования
+  • Использует только кэш
+    (минимум обращений к БД)
+end note
+
+note right of statsIngester
+  • Высокая write-нагрузка
+  • Полностью асинхронный
+  • Можно масштабировать
+    независимо от RTB-пути
+end note
+
+note right of eventBus
+  **Ключевые преимущества**
+  • Разделение критичных
+    и некритичных потоков
+  • Сглаживание пиков
+  • Event-driven архитектура
+end note
+
+note bottom of auctionCache
+  **Критичный инфраструктурный компонент**
+  • Убирает синхронные обращения
+    к PostgreSQL из hot path
+  • Обеспечивает P95 ≤ 80–100 ms
+end note
+
+legend right
+  |= Цвет |= Значение |
+  | <#LightBlue> | Latency-critical path |
+  | <#LightGreen> | Асинхронная обработка |
+  | <#LightYellow> | Бизнес-сервисы |
+  | <#Pink> | Инфраструктура и данные |
+  |  | Целевые характеристики: |
+  |  | • 50 000 RPS |
+  |  | • P95 ≤ 80–100 ms |
+  |  | • SLA 99.9% |
+  |  | • Горизонтальное масштабирование |
+  |  | • Event-driven |
+  |  | • Мультирегион (готово) |
+endlegend
+
+@enduml
